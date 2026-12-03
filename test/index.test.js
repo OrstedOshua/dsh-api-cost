@@ -766,5 +766,202 @@ test('few days get labelled on every column (no sparsity needed)', async () => {
   const labels = days.map((d, i) => (i % step === 0 || i === days.length - 1 ? chartLabel(d) : null))
   assert.equal(labels.filter(Boolean).length, days.length, 'every column is labelled for 5 days')
 })
+// ---------------------------------------------------------------------------
+// New features: per-chat chart (getDaysForSession), the period switch
+// (20/60/90), and Central Bank (CBR) rate parsing from the official
+// daily_utf8.xml.
+// ---------------------------------------------------------------------------
+
+/** GET with an explicit `period` query (and optional session). */
+async function getPeriod(fetch, period, sessionId) {
+  const q = []
+  if (sessionId) q.push('session=' + encodeURIComponent(sessionId))
+  if (period != null) q.push('period=' + period)
+  const query = q.length ? '?' + q.join('&') : ''
+  const res = await request(fetch, { method: 'GET', url: 'http://localhost' + ROUTE + query })
+  return res.json()
+}
+
+test('personal chart shows only that chat own spend series (per-session days)', async () => {
+  const app = makeApp()
+  await post(app.fetch, { action: 'setPrices', prices: PRICE })
+
+  nowOverride = Date.parse('2026-11-18T10:00:00')
+  app.emit('chat-a', { outputTokens: 2 }) // cost 2 on 11-18
+  nowOverride = Date.parse('2026-11-19T10:00:00')
+  app.emit('chat-b', { outputTokens: 5 }) // cost 5 on 11-19
+
+  // The overall chart combines both chats.
+  const all = await get(app.fetch)
+  const allByDate = Object.fromEntries(all.days.map((d) => [d.date, d.costRub]))
+  assert.equal(allByDate['2026-11-18'], 2)
+  assert.equal(allByDate['2026-11-19'], 5)
+
+  // Chat A's personal chart contains only A's spend.
+  const a = await get(app.fetch, 'chat-a')
+  assert.equal(a.session.sessionId, 'chat-a')
+  const aByDate = Object.fromEntries(a.days.map((d) => [d.date, d.costRub]))
+  assert.equal(aByDate['2026-11-18'], 2)
+  assert.equal(aByDate['2026-11-19'], 0)
+
+  // Chat B's personal chart contains only B's spend.
+  const b = await get(app.fetch, 'chat-b')
+  const bByDate = Object.fromEntries(b.days.map((d) => [d.date, d.costRub]))
+  assert.equal(bByDate['2026-11-18'], 0)
+  assert.equal(bByDate['2026-11-19'], 5)
+})
+
+test('GET period query widens the chart window to 60 days', async () => {
+  const app = makeApp()
+  await post(app.fetch, { action: 'setPrices', prices: PRICE })
+  nowOverride = Date.parse('2026-11-18T10:00:00')
+  app.emit('s', { outputTokens: 2 }) // cost 2 on 11-18
+  nowOverride = Date.parse('2026-11-19T12:00:00')
+
+  const p60 = await getPeriod(app.fetch, 60)
+  assert.equal(p60.days.length, 60)
+  assert.deepEqual(
+    p60.days.map((d) => d.date),
+    lastNDays(60, 2026, 10, 19),
+  )
+  const byDate = Object.fromEntries(p60.days.map((d) => [d.date, d.costRub]))
+  assert.equal(byDate['2026-11-18'], 2)
+})
+
+test('period is clamped to [1,90]; invalid values default to 20', async () => {
+  const app = makeApp()
+  nowOverride = Date.parse('2026-11-19T12:00:00')
+
+  const p90 = await getPeriod(app.fetch, 90)
+  assert.equal(p90.days.length, 90)
+
+  const p200 = await getPeriod(app.fetch, 200)
+  assert.equal(p200.days.length, 90) // capped at MAX_DAYS (90)
+
+  const p0 = await getPeriod(app.fetch, 0)
+  assert.equal(p0.days.length, 1) // floored at 1
+
+  const pNaN = await getPeriod(app.fetch, 'abc')
+  assert.equal(pNaN.days.length, 20) // NaN -> default 20
+})
+
+test('personal chart honours the selected period too', async () => {
+  const app = makeApp()
+  await post(app.fetch, { action: 'setPrices', prices: PRICE })
+  nowOverride = Date.parse('2026-11-18T10:00:00')
+  app.emit('chat-a', { outputTokens: 2 }) // cost 2 on 11-18
+  nowOverride = Date.parse('2026-11-19T12:00:00')
+
+  const a = await getPeriod(app.fetch, 60, 'chat-a')
+  assert.equal(a.days.length, 60)
+  const byDate = Object.fromEntries(a.days.map((d) => [d.date, d.costRub]))
+  assert.equal(byDate['2026-11-18'], 2)
+})
+
+test('clearSession drops the per-chat series from daysBySession', async () => {
+  const app = makeApp()
+  await post(app.fetch, { action: 'setPrices', prices: PRICE })
+  nowOverride = Date.parse('2026-11-18T10:00:00')
+  app.emit('chat-a', { outputTokens: 2 })
+
+  await post(app.fetch, { action: 'clearSession', session: 'chat-a' })
+  assert.deepEqual(readState().daysBySession, {})
+})
+
+// ---- Central Bank (CBR) rate parsing --------------------------------------
+// The host now consumes the official daily_utf8.xml from cbr-xml-daily.ru
+// (Valute blocks with CharCode / Nominal / Value). We stub the global fetch to
+// return that document and verify the parse. Rates are cached for an hour, so
+// each test advances the fake clock beyond the TTL to force a real re-fetch.
+// The base currency for the UI remains USD (derived from the RUB/USD rate).
+
+let ratesTestSeq = 0
+
+/**
+ * Install a global fetch that responds with `body` via `res.text()`
+ * (the CBR XML path) and return a restore() callback. Pushes the fake clock
+ * further forward each call so every test bypasses the 1-hour rate cache.
+ */
+function withRatesText(body) {
+  const prevFetch = globalThis.fetch
+  const prevNow = nowOverride
+  ratesTestSeq += 1
+  nowOverride = REAL_NOW() + 7200_000 + ratesTestSeq * 3600_000
+  globalThis.fetch = () => Promise.resolve({ ok: true, status: 200, text: async () => body })
+  return {
+    restore() {
+      globalThis.fetch = prevFetch
+      nowOverride = prevNow
+    },
+  }
+}
+
+const CBR_XML = `<ValCurs Date="01.12.2026" name="Foreign Currency Market">
+  <Valute ID="R01035"><NumCode>643</NumCode><CharCode>RUB</CharCode><Nominal>1</Nominal><Name>Российский рубль</Name><Value>1</Value></Valute>
+  <Valute ID="R01235"><NumCode>840</NumCode><CharCode>USD</CharCode><Nominal>1</Nominal><Name>Доллар США</Name><Value>88,5</Value></Valute>
+  <Valute ID="R01239"><NumCode>978</NumCode><CharCode>EUR</CharCode><Nominal>1</Nominal><Name>Евро</Name><Value>93,4</Value></Valute>
+  <Valute ID="R01375"><NumCode>156</NumCode><CharCode>CNY</CharCode><Nominal>1</Nominal><Name>Юань</Name><Value>12,1</Value></Valute>
+</ValCurs>`
+
+test('CBR official XML is parsed into the USD-base rate table', async () => {
+  const resp = withRatesText(CBR_XML)
+  try {
+    const app = makeApp()
+    const payload = await get(app.fetch)
+    assert.equal(payload.rates.base, 'USD')
+    assert.equal(payload.rates.USD, 1)
+    assert.equal(payload.rates.date, '01.12.2026')
+    // USD nominal 1 / value 88.5 -> 88.5 RUB per USD.
+    assert.ok(Math.abs(payload.rates.RUB - 88.5) < 1e-9, `RUB=${payload.rates.RUB}`)
+    assert.ok(Math.abs(payload.rates.EUR - 88.5 / 93.4) < 1e-9, `EUR=${payload.rates.EUR}`)
+    assert.ok(Math.abs(payload.rates.CNY - 88.5 / 12.1) < 1e-9, `CNY=${payload.rates.CNY}`)
+  } finally {
+    resp.restore()
+  }
+})
+
+test('legacy JSON rate fallback still produces the USD-base table', async () => {
+  const prevFetch = globalThis.fetch
+  const prevNow = nowOverride
+  ratesTestSeq += 1
+  nowOverride = REAL_NOW() + 7200_000 + ratesTestSeq * 3600_000
+  globalThis.fetch = () =>
+    Promise.resolve({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        result: 'success',
+        date: '2026-01-01',
+        rates: { USD: 1, EUR: 0.9, RUB: 90, CNY: 7.2 },
+      }),
+    })
+  try {
+    const app = makeApp()
+    const payload = await get(app.fetch)
+    assert.equal(payload.rates.base, 'USD')
+    assert.equal(payload.rates.USD, 1)
+    assert.equal(payload.rates.RUB, 90)
+    assert.equal(payload.rates.EUR, 0.9)
+    assert.equal(payload.rates.CNY, 7.2)
+    assert.equal(payload.rates.date, '2026-01-01')
+  } finally {
+    globalThis.fetch = prevFetch
+    nowOverride = prevNow
+  }
+})
+
+test('malformed CBR XML degrades gracefully (never crashes the GET)', async () => {
+  const resp = withRatesText('<not-a-valcurs-document>')
+  try {
+    const app = makeApp()
+    const payload = await get(app.fetch)
+    // Must still answer with a coherent, USD-base rates object.
+    assert.equal(payload.rates.base, 'USD')
+    assert.equal(payload.rates.USD, 1)
+    assert.ok(Number.isFinite(payload.rates.RUB))
+  } finally {
+    resp.restore()
+  }
+})
 
 // end of dsh-api-cost test suite
