@@ -5,5 +5,6 @@ node_modules/
 # Logs / temp
 *.log
 *.tmp
+*.tgz
 .DS_Store
 Thumbs.db
